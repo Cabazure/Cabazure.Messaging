@@ -180,6 +180,26 @@ When a processor throws an exception, the error is logged as a warning, or passe
 
 For Event Hub processors, both checkpointed and stateless, the `CancellationToken` passed to `ProcessAsync` is canceled when processing stops. For checkpointed processors, that also happens when another instance takes over the partition while a new version rolls out. An `OperationCanceledException` thrown after that point is not treated as an error. A checkpointed processor abandons the rest of the batch and writes no checkpoint, so the next owner of the partition resumes from the last checkpoint. Cancellation while the checkpoint is being written is handled the same way.
 
+#### Tracing
+
+Processors start an activity for each message they process, from the `Cabazure.Messaging` activity source. Logs written and outgoing calls made while processing a message then share its trace, including the warning logged when processing fails or the call to `IProcessErrorHandler`. Add the source to OpenTelemetry to record the activities:
+
+```csharp
+builder.Services.AddOpenTelemetry()
+    .WithTracing(tracing => tracing
+        .AddSource(MessagingActivitySource.Name));
+```
+
+The activity is a consumer span named `process {destination}`, where the destination is the event hub, queue or Service Bus entity path. It is tagged with the [OpenTelemetry messaging attributes](https://opentelemetry.io/docs/specs/semconv/messaging/) `messaging.system`, `messaging.operation.type`, `messaging.destination.name` and `messaging.message.id`, along with `cabazure.message.type` and `cabazure.processor.type`. Event Hub activities are also tagged with the consumer group and partition id, Service Bus activities with the delivery count and Storage Queue activities with the dequeue count. When processing fails, the activity status is set to `Error` and `error.type` to the type of the exception. The exception itself is left to the log or `IProcessErrorHandler`, so it is not recorded twice. Messages skipped by a filter are not traced.
+
+An activity is a child of the current activity, if there is one:
+
+* **Event Hub processors** start it inside the Event Hubs SDK's activity for the batch. That activity links to the context each event was published in, and so does the activity for each event.
+* **Service Bus processors** start it inside the Service Bus SDK's activity for the message, which is a child of the context the message was published in. A failed message is logged, or passed to `IProcessErrorHandler`, within the activity, and its exception is then rethrown so the SDK abandons the message.
+* **Event Hub stateless processors** and **Storage Queue processors** have no SDK activity, so each message starts a new trace. Storage Queue messages carry no trace context to link to.
+
+The SDK activities are only created when the Azure SDK's activity sources are enabled, as the Azure Monitor OpenTelemetry distro does.
+
 #### Storage Queue processing retries
 
 Storage Queue processors delete failed messages by default, after logging the error or calling `IProcessErrorHandler`. Opt in to queue redelivery with `WithRetryDelay`:

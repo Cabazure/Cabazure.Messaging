@@ -78,7 +78,9 @@ public class EventHubBuilder(
                 s.GetRequiredService<ILogger<TProcessor>>(),
                 s.GetRequiredService<TProcessor>(),
                 config.SerializerOptions,
-                processorBuilder.Filters);
+                processorBuilder.Filters,
+                eventHubName,
+                consumerGroup);
 
             var batchProcessor = s
                 .GetRequiredService<IEventHubProcessorFactory>()
