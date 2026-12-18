@@ -1,6 +1,8 @@
-﻿using System.Text.Json;
+﻿using System.Diagnostics;
+using System.Text.Json;
 using Azure.Storage.Queues;
 using Azure.Storage.Queues.Models;
+using Cabazure.Messaging.Diagnostics;
 using Cabazure.Messaging.StorageQueue.Internal;
 using Microsoft.Extensions.Logging;
 
@@ -388,5 +390,60 @@ public sealed class StorageQueueProcessorServiceTests : IDisposable
                 Arg.Any<object?>(),
                 options.PollingInterval,
                 Timeout.InfiniteTimeSpan);
+    }
+
+    [Fact]
+    public async Task Should_Trace_Each_Message()
+    {
+        var queueName = Guid.NewGuid().ToString();
+        queueClient.Name.Returns(queueName);
+        using var collector = new ActivityCollector(queueName);
+
+        await sut.StartAsync(cancellationToken);
+        await sut.ExecuteTask!;
+
+        collector.Activities
+            .Select(a => a.GetTagItem(MessagingTags.MessageId))
+            .Should().Equal(queueMessages.Select(m => m.MessageId));
+        collector.Activities.Should().AllSatisfy(a =>
+        {
+            a.DisplayName.Should().Be($"process {queueName}");
+            a.Kind.Should().Be(ActivityKind.Consumer);
+            a.Status.Should().Be(ActivityStatusCode.Unset);
+            a.GetTagItem(MessagingTags.System).Should().Be("storagequeue");
+            a.GetTagItem(MessagingTags.StorageQueueDequeueCount).Should().Be(0L);
+            a.GetTagItem(MessagingTags.ProcessorType).Should().Be(nameof(TProcessor));
+        });
+    }
+
+    [Fact]
+    public async Task Should_Mark_Failed_Message_And_Handle_Error_Within_Its_Trace()
+    {
+        var queueName = Guid.NewGuid().ToString();
+        queueClient.Name.Returns(queueName);
+        using var collector = new ActivityCollector(queueName);
+        var errorActivities = new List<Activity?>();
+        processor
+            .ProcessAsync(default!, default!, TestContext.Current.CancellationToken)
+            .ReturnsForAnyArgs(Task.FromException(new InvalidOperationException("Boom")));
+        processor
+            .ProcessErrorAsync(default!, TestContext.Current.CancellationToken)
+            .ReturnsForAnyArgs(_ =>
+            {
+                errorActivities.Add(Activity.Current);
+                return Task.CompletedTask;
+            });
+
+        await sut.StartAsync(cancellationToken);
+        await sut.ExecuteTask!;
+
+        collector.Activities.Should().HaveCount(3);
+        collector.Activities.Should().AllSatisfy(a =>
+        {
+            a.Status.Should().Be(ActivityStatusCode.Error);
+            a.StatusDescription.Should().Be("Boom");
+            a.GetTagItem(MessagingTags.ErrorType).Should().Be(typeof(InvalidOperationException).FullName);
+        });
+        errorActivities.Should().Equal(collector.Activities);
     }
 }

@@ -1,6 +1,8 @@
-﻿using System.Text.Json;
+﻿using System.Diagnostics;
+using System.Text.Json;
 using Azure.Messaging.EventHubs;
 using Azure.Messaging.EventHubs.Primitives;
+using Cabazure.Messaging.Diagnostics;
 using Microsoft.Extensions.Logging;
 
 namespace Cabazure.Messaging.EventHub.Internal;
@@ -23,7 +25,9 @@ public class EventHubBatchHandler<TMessage, TProcessor>(
     ILogger<TProcessor> logger,
     TProcessor processor,
     JsonSerializerOptions serializerOptions,
-    List<Func<IDictionary<string, object>, bool>> filters)
+    List<Func<IDictionary<string, object>, bool>> filters,
+    string eventHubName,
+    string consumerGroup)
     : IEventHubBatchHandler<TMessage, TProcessor>
     where TProcessor : IMessageProcessor<TMessage>
 {
@@ -39,12 +43,19 @@ public class EventHubBatchHandler<TMessage, TProcessor>(
         {
             lastEvent = evt;
 
+            Activity? activity = null;
             try
             {
                 if (!filters.TrueForAll(f => f.Invoke(evt.Properties)))
                 {
                     continue;
                 }
+
+                activity = EventHubActivity.Start<TMessage, TProcessor>(
+                    evt,
+                    eventHubName,
+                    consumerGroup,
+                    partition.PartitionId);
 
                 var message = evt.EventBody
                     .ToObjectFromJson<TMessage>(serializerOptions);
@@ -70,8 +81,13 @@ public class EventHubBatchHandler<TMessage, TProcessor>(
             }
             catch (Exception ex)
             {
+                activity.SetFailed(ex);
                 await ProcessErrorAsync(ex, cancellationToken)
                     .ConfigureAwait(false);
+            }
+            finally
+            {
+                activity?.Dispose();
             }
         }
 

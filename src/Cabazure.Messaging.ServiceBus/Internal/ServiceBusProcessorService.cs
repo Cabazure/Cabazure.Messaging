@@ -1,5 +1,6 @@
 ﻿using System.Text.Json;
 using Azure.Messaging.ServiceBus;
+using Cabazure.Messaging.Diagnostics;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
 
@@ -47,16 +48,38 @@ public class ServiceBusProcessorService<TMessage, TProcessor>(
             return;
         }
 
-        var metadata = ServiceBusMetadata
-            .Create(args.Message);
+        // The Service Bus SDK traces each message as a child of the context it was published in,
+        // so this is a child of that, and needs no link.
+        using var activity = MessagingActivitySource.StartProcessActivity(
+            "servicebus",
+            args.EntityPath,
+            typeof(TMessage),
+            typeof(TProcessor),
+            tags:
+            [
+                new(MessagingTags.MessageId, args.Message.MessageId),
+                new(MessagingTags.ServiceBusDeliveryCount, args.Message.DeliveryCount),
+            ]);
 
-        var message = args.Message.Body
-            .ToObjectFromJson<TMessage>(serializerOptions);
+        try
+        {
+            var metadata = ServiceBusMetadata
+                .Create(args.Message);
 
-        await processor.ProcessAsync(
-            message!,
-            metadata,
-            args.CancellationToken);
+            var message = args.Message.Body
+                .ToObjectFromJson<TMessage>(serializerOptions);
+
+            await processor.ProcessAsync(
+                message!,
+                metadata,
+                args.CancellationToken);
+        }
+        catch (Exception ex) when (!args.CancellationToken.IsCancellationRequested)
+        {
+            // The SDK passes the exception to OnProcessErrorAsync and abandons the message.
+            activity.SetFailed(ex);
+            throw;
+        }
     }
 
     private async Task OnProcessErrorAsync(ProcessErrorEventArgs args)

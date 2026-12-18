@@ -1,5 +1,6 @@
 ﻿using System.Text.Json;
 using Azure.Storage.Queues;
+using Cabazure.Messaging.Diagnostics;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
 
@@ -47,6 +48,17 @@ public class StorageQueueProcessorService<TMessage, TProcessor>(
                 cancellationToken: stoppingToken);
             foreach (var message in messages.Value)
             {
+                using var activity = MessagingActivitySource.StartProcessActivity(
+                    "storagequeue",
+                    queueClient.Name,
+                    typeof(TMessage),
+                    typeof(TProcessor),
+                    tags:
+                    [
+                        new(MessagingTags.MessageId, message.MessageId),
+                        new(MessagingTags.StorageQueueDequeueCount, message.DequeueCount),
+                    ]);
+
                 try
                 {
                     if (message.Body.ToObjectFromJson<TMessage>(serializerOptions) is { } obj)
@@ -61,6 +73,7 @@ public class StorageQueueProcessorService<TMessage, TProcessor>(
                 }
                 catch (Exception ex)
                 {
+                    activity.SetFailed(ex);
                     await OnProcessErrorAsync(ex, stoppingToken);
 
                     if (options.RetryDelay is { } retryDelay)

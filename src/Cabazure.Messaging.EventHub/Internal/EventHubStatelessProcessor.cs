@@ -1,6 +1,8 @@
-﻿using System.Text.Json;
+﻿using System.Diagnostics;
+using System.Text.Json;
 using Azure.Messaging.EventHubs;
 using Azure.Messaging.EventHubs.Consumer;
+using Cabazure.Messaging.Diagnostics;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
 
@@ -122,12 +124,19 @@ public class EventHubStatelessProcessor<TMessage, TProcessor>(
         PartitionContext partition,
         CancellationToken cancellationToken)
     {
+        Activity? activity = null;
         try
         {
             if (!filters.TrueForAll(f => f.Invoke(data.Properties)))
             {
                 return;
             }
+
+            activity = EventHubActivity.Start<TMessage, TProcessor>(
+                data,
+                client.EventHubName,
+                client.ConsumerGroup,
+                partition.PartitionId);
 
             var message = data.EventBody
                 .ToObjectFromJson<TMessage>(serializerOptions);
@@ -147,9 +156,14 @@ public class EventHubStatelessProcessor<TMessage, TProcessor>(
         }
         catch (Exception exception)
         {
+            activity.SetFailed(exception);
             await ProcessErrorAsync(
                 exception,
                 cancellationToken);
+        }
+        finally
+        {
+            activity?.Dispose();
         }
     }
 
