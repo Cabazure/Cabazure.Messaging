@@ -15,7 +15,14 @@ internal static class EventHubActivity
         string eventHubName,
         string consumerGroup,
         string partitionId)
-        => MessagingActivitySource.StartProcessActivity(
+    {
+        // Avoid reading the event's properties when nothing records the activity.
+        if (!MessagingActivitySource.HasListeners())
+        {
+            return null;
+        }
+
+        return MessagingActivitySource.StartProcessActivity(
             "eventhubs",
             eventHubName,
             typeof(TMessage),
@@ -26,4 +33,5 @@ internal static class EventHubActivity
                 new(MessagingTags.PartitionId, partitionId),
                 new(MessagingTags.MessageId, data.MessageId),
             ]);
+    }
 }

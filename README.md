@@ -195,7 +195,7 @@ The activity is a consumer span named `process {destination}`, where the destina
 An activity is a child of the current activity, if there is one:
 
 * **Event Hub processors** start it inside the Event Hubs SDK's activity for the batch. That activity links to the context each event was published in, and so does the activity for each event.
-* **Service Bus processors** start it inside the Service Bus SDK's activity for the message, which is a child of the context the message was published in. A failed message's exception is passed on to the SDK, which logs it or calls `IProcessErrorHandler` within its own activity, so in the same trace.
+* **Service Bus processors** start it inside the Service Bus SDK's activity for the message, which is a child of the context the message was published in. A failed message is logged, or passed to `IProcessErrorHandler`, within the activity, and its exception is then rethrown so the SDK abandons the message.
 * **Event Hub stateless processors** and **Storage Queue processors** have no SDK activity, so each message starts a new trace. Storage Queue messages carry no trace context to link to.
 
 The SDK activities are only created when the Azure SDK's activity sources are enabled, as the Azure Monitor OpenTelemetry distro does.

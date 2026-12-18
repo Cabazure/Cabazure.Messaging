@@ -17,6 +17,12 @@ public static class MessagingActivitySource
         typeof(MessagingActivitySource).Assembly.GetName().Version?.ToString());
 
     /// <summary>
+    /// Whether anything listens to the activities, so work needed only for tracing can be skipped.
+    /// </summary>
+    public static bool HasListeners()
+        => Source.HasListeners();
+
+    /// <summary>
     /// Starts a consumer activity for processing one message, as a child of the current
     /// activity if there is one. Returns <see langword="null"/> when nothing listens to it.
     /// </summary>

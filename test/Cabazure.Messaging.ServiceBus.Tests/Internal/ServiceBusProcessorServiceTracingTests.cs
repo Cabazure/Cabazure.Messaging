@@ -10,9 +10,12 @@ namespace Cabazure.Messaging.ServiceBus.Tests.Internal;
 public class ServiceBusProcessorServiceTracingTests
 {
     public record TMessage(string Data);
-    public class TProcessor : IMessageProcessor<TMessage>
+    public class TProcessor : IMessageProcessor<TMessage>, IProcessErrorHandler
     {
         public virtual Task ProcessAsync(TMessage message, MessageMetadata metadata, CancellationToken cancellationToken)
+            => Task.CompletedTask;
+
+        public virtual Task ProcessErrorAsync(Exception exception, CancellationToken cancellationToken)
             => Task.CompletedTask;
     }
 
@@ -22,12 +25,16 @@ public class ServiceBusProcessorServiceTracingTests
     private readonly ServiceBusProcessorService<TMessage, TProcessor> sut;
 
     private Func<ProcessMessageEventArgs, Task>? handler;
+    private Func<ProcessErrorEventArgs, Task>? errorHandler;
 
     public ServiceBusProcessorServiceTracingTests()
     {
         client
             .When(c => c.ProcessMessageAsync += Arg.Any<Func<ProcessMessageEventArgs, Task>>())
             .Do(c => handler = c.Arg<Func<ProcessMessageEventArgs, Task>>());
+        client
+            .When(c => c.ProcessErrorAsync += Arg.Any<Func<ProcessErrorEventArgs, Task>>())
+            .Do(c => errorHandler = c.Arg<Func<ProcessErrorEventArgs, Task>>());
 
         sut = new ServiceBusProcessorService<TMessage, TProcessor>(
             Substitute.For<ILogger<TProcessor>>(),
@@ -83,6 +90,58 @@ public class ServiceBusProcessorServiceTracingTests
         var activity = collector.Activities.Single();
         activity.Status.Should().Be(ActivityStatusCode.Error);
         activity.GetTagItem(MessagingTags.ErrorType).Should().Be(typeof(InvalidOperationException).FullName);
+    }
+
+    [Fact]
+    public async Task Should_Handle_Error_Within_Message_Trace_Once()
+    {
+        using var collector = new ActivityCollector(entityPath);
+        var exception = new InvalidOperationException("Boom");
+        Activity? errorActivity = null;
+        processor
+            .ProcessAsync(default!, default!, TestContext.Current.CancellationToken)
+            .ReturnsForAnyArgs(Task.FromException(exception));
+        processor
+            .ProcessErrorAsync(default!, TestContext.Current.CancellationToken)
+            .ReturnsForAnyArgs(_ =>
+            {
+                errorActivity = Activity.Current;
+                return Task.CompletedTask;
+            });
+        await sut.StartAsync(TestContext.Current.CancellationToken);
+
+        var act = () => InvokeHandlerAsync(CreateArgs(TestContext.Current.CancellationToken));
+        await act.Should().ThrowAsync<InvalidOperationException>();
+
+        // The SDK passes the rethrown exception to the error handler as well.
+        await errorHandler!.Invoke(new ProcessErrorEventArgs(
+            exception,
+            ServiceBusErrorSource.ProcessMessageCallback,
+            "namespace",
+            entityPath,
+            TestContext.Current.CancellationToken));
+
+        await processor
+            .Received(1)
+            .ProcessErrorAsync(exception, Arg.Any<CancellationToken>());
+        errorActivity.Should().BeSameAs(collector.Activities.Single());
+    }
+
+    [Fact]
+    public async Task Should_Mark_Message_Failed_When_Stopping_Without_Cancellation()
+    {
+        using var collector = new ActivityCollector(entityPath);
+        using var cts = new CancellationTokenSource();
+        await cts.CancelAsync();
+        processor
+            .ProcessAsync(default!, default!, TestContext.Current.CancellationToken)
+            .ReturnsForAnyArgs(Task.FromException(new IOException("Boom")));
+        await sut.StartAsync(TestContext.Current.CancellationToken);
+
+        var act = () => InvokeHandlerAsync(CreateArgs(cts.Token));
+
+        await act.Should().ThrowAsync<IOException>();
+        collector.Activities.Single().Status.Should().Be(ActivityStatusCode.Error);
     }
 
     [Fact]

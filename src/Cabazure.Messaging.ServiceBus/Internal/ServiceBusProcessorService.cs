@@ -1,4 +1,5 @@
-﻿using System.Text.Json;
+﻿using System.Runtime.CompilerServices;
+using System.Text.Json;
 using Azure.Messaging.ServiceBus;
 using Cabazure.Messaging.Diagnostics;
 using Microsoft.Extensions.Hosting;
@@ -16,6 +17,12 @@ public class ServiceBusProcessorService<TMessage, TProcessor>(
     , IHostedService
     where TProcessor : class, IMessageProcessor<TMessage>
 {
+    private static readonly object Handled = new();
+
+    // Errors from processing are handled within the message's activity, and still rethrown so
+    // the SDK abandons the message. The SDK then passes them to OnProcessErrorAsync again.
+    private readonly ConditionalWeakTable<Exception, object> handledErrors = new();
+
     private bool isStarted;
 
     public bool IsRunning => isStarted && client.IsProcessing;
@@ -48,8 +55,8 @@ public class ServiceBusProcessorService<TMessage, TProcessor>(
             return;
         }
 
-        // The Service Bus SDK traces each message as a child of the context it was published in,
-        // so this is a child of that, and needs no link.
+        // When Azure SDK tracing is enabled, the Service Bus SDK traces each message as a child of
+        // the context it was published in, so this is a child of that, and needs no link.
         using var activity = MessagingActivitySource.StartProcessActivity(
             "servicebus",
             args.EntityPath,
@@ -74,28 +81,45 @@ public class ServiceBusProcessorService<TMessage, TProcessor>(
                 metadata,
                 args.CancellationToken);
         }
-        catch (Exception ex) when (!args.CancellationToken.IsCancellationRequested)
+        catch (Exception ex) when (ex is not OperationCanceledException || !args.CancellationToken.IsCancellationRequested)
         {
-            // The SDK passes the exception to OnProcessErrorAsync and abandons the message.
             activity.SetFailed(ex);
+            await HandleErrorAsync(ex, args.CancellationToken);
+            handledErrors.Add(ex, Handled);
+
+            // The SDK abandons the message, so it is delivered again.
             throw;
         }
     }
 
     private async Task OnProcessErrorAsync(ProcessErrorEventArgs args)
     {
+        if (handledErrors.TryGetValue(args.Exception, out _))
+        {
+            return;
+        }
+
+        await HandleErrorAsync(
+            args.Exception,
+            args.CancellationToken);
+    }
+
+    private async Task HandleErrorAsync(
+        Exception exception,
+        CancellationToken cancellationToken)
+    {
         if (processor is IProcessErrorHandler handler)
         {
             await handler.ProcessErrorAsync(
-                args.Exception,
-                args.CancellationToken);
+                exception,
+                cancellationToken);
         }
         else
         {
             logger.FailedToProcessMessage(
                 typeof(TMessage).Name,
                 typeof(TProcessor).Name,
-                args.Exception);
+                exception);
         }
     }
 }
