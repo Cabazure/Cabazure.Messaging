@@ -128,6 +128,37 @@ public class ServiceBusProcessorServiceTracingTests
     }
 
     [Fact]
+    public async Task Should_Handle_Same_Exception_Once_For_Each_Message()
+    {
+        var exception = new InvalidOperationException("Boom");
+        processor
+            .ProcessAsync(default!, default!, TestContext.Current.CancellationToken)
+            .ReturnsForAnyArgs(Task.FromException(exception));
+        await sut.StartAsync(TestContext.Current.CancellationToken);
+
+        for (var i = 0; i < 2; i++)
+        {
+            var act = () => InvokeHandlerAsync(CreateArgs(TestContext.Current.CancellationToken));
+            (await act.Should().ThrowAsync<InvalidOperationException>()).Which.Should().BeSameAs(exception);
+        }
+
+        // The SDK reports the exception once for each message, then a third time from elsewhere.
+        for (var i = 0; i < 3; i++)
+        {
+            await errorHandler!.Invoke(new ProcessErrorEventArgs(
+                exception,
+                ServiceBusErrorSource.ProcessMessageCallback,
+                "namespace",
+                entityPath,
+                TestContext.Current.CancellationToken));
+        }
+
+        await processor
+            .Received(3)
+            .ProcessErrorAsync(exception, Arg.Any<CancellationToken>());
+    }
+
+    [Fact]
     public async Task Should_Mark_Message_Failed_When_Stopping_Without_Cancellation()
     {
         using var collector = new ActivityCollector(entityPath);

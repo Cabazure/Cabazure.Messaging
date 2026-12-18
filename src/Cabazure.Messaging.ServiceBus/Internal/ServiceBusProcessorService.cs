@@ -17,11 +17,11 @@ public class ServiceBusProcessorService<TMessage, TProcessor>(
     , IHostedService
     where TProcessor : class, IMessageProcessor<TMessage>
 {
-    private static readonly object Handled = new();
-
     // Errors from processing are handled within the message's activity, and still rethrown so
-    // the SDK abandons the message. The SDK then passes them to OnProcessErrorAsync again.
-    private readonly ConditionalWeakTable<Exception, object> handledErrors = new();
+    // the SDK abandons the message. The SDK then passes them to OnProcessErrorAsync again, once
+    // for each message. A processor can throw the same exception instance for several messages,
+    // so this counts the reports still to come for each exception.
+    private readonly ConditionalWeakTable<Exception, StrongBox<int>> handledErrors = new();
 
     private bool isStarted;
 
@@ -85,7 +85,8 @@ public class ServiceBusProcessorService<TMessage, TProcessor>(
         {
             activity.SetFailed(ex);
             await HandleErrorAsync(ex, args.CancellationToken);
-            handledErrors.Add(ex, Handled);
+            Interlocked.Increment(
+                ref handledErrors.GetValue(ex, _ => new StrongBox<int>()).Value);
 
             // The SDK abandons the message, so it is delivered again.
             throw;
@@ -94,7 +95,8 @@ public class ServiceBusProcessorService<TMessage, TProcessor>(
 
     private async Task OnProcessErrorAsync(ProcessErrorEventArgs args)
     {
-        if (handledErrors.TryGetValue(args.Exception, out _))
+        if (handledErrors.TryGetValue(args.Exception, out var pending)
+            && TryTakeReport(pending))
         {
             return;
         }
@@ -102,6 +104,22 @@ public class ServiceBusProcessorService<TMessage, TProcessor>(
         await HandleErrorAsync(
             args.Exception,
             args.CancellationToken);
+    }
+
+    private static bool TryTakeReport(StrongBox<int> pending)
+    {
+        int count;
+        do
+        {
+            count = Volatile.Read(ref pending.Value);
+            if (count == 0)
+            {
+                return false;
+            }
+        }
+        while (Interlocked.CompareExchange(ref pending.Value, count - 1, count) != count);
+
+        return true;
     }
 
     private async Task HandleErrorAsync(
